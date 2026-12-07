@@ -59,6 +59,7 @@ type flags struct {
 	dryRun         bool
 	append         bool
 	reveal         bool
+	plain          bool
 	recursive      bool
 	paramType      string
 	description    string
@@ -142,6 +143,7 @@ AWS Secrets Manager (sm:// — path is the secret name; #key selects a JSON key)
 	cmd.Flags().BoolVar(&f.dryRun, "dry-run", false, "Show diff without uploading")
 	cmd.Flags().BoolVar(&f.append, "append", false, "Append stdin to the existing value instead of replacing it (pipe-in)")
 	cmd.Flags().BoolVar(&f.reveal, "reveal", false, "Expose secret values: SecureString (ssm://) and all sm:// secrets")
+	cmd.Flags().BoolVar(&f.plain, "plain", false, "sm:// — store the value as plain text, skipping the JSON check (e.g. a password starting with '{')")
 	cmd.Flags().BoolVar(&f.recursive, "recursive", false, "List parameters/secrets recursively (ssm://, sm://)")
 	cmd.Flags().StringVar(&f.paramType, "type", "", "Parameter type when creating a new ssm:// parameter (String|StringList|SecureString)")
 	cmd.Flags().StringVar(&f.description, "description", "", "Description to set when writing an ssm:// parameter or creating an sm:// secret (empty keeps the current one)")

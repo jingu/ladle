@@ -227,7 +227,7 @@ func TestCreateSMSecret_JSONStoredCompact(t *testing.T) {
 	c := sm.NewFake()
 	ed := writeFakeEditor(t, "printf '{\\n  \"user\": \"admin\"\\n}\\n' > \"$1\"\n")
 	f := &flags{yes: true, editorCmd: ed, description: "db creds"}
-	if _, err := createSMSecret(context.Background(), c, "prod/db", f); err != nil {
+	if _, err := createSMSecret(context.Background(), c, "prod/db", nil, f); err != nil {
 		t.Fatalf("createSMSecret: %v", err)
 	}
 	if got := c.Current("prod/db"); got != `{"user":"admin"}` {
@@ -242,11 +242,96 @@ func TestCreateSMSecret_PlainTextTrimsEditorNewline(t *testing.T) {
 	c := sm.NewFake()
 	ed := writeFakeEditor(t, "printf 'tok3n\\n' > \"$1\"\n")
 	f := &flags{yes: true, editorCmd: ed}
-	if _, err := createSMSecret(context.Background(), c, "prod/token", f); err != nil {
+	if _, err := createSMSecret(context.Background(), c, "prod/token", nil, f); err != nil {
 		t.Fatalf("createSMSecret: %v", err)
 	}
 	if got := c.Current("prod/token"); got != "tok3n" {
 		t.Errorf("stored %q, want %q", got, "tok3n")
+	}
+}
+
+// A new secret whose text starts like JSON but does not parse can be kept as
+// plain text from the edit-again prompt.
+func TestCreateSMSecret_InvalidJSONSavedAsPlain(t *testing.T) {
+	c := sm.NewFake()
+	ed := writeFakeEditor(t, "printf '{abc\\n' > \"$1\"\n")
+	withStdin(t, "p\ny\n") // save as plain text, then confirm
+	f := &flags{editorCmd: ed}
+	if _, err := createSMSecret(context.Background(), c, "prod/token", nil, f); err != nil {
+		t.Fatalf("createSMSecret: %v", err)
+	}
+	if got := c.Current("prod/token"); got != "{abc" {
+		t.Errorf("stored %q, want %q", got, "{abc")
+	}
+}
+
+func TestCreateSMSecret_PlainFlagSkipsJSONCheck(t *testing.T) {
+	c := sm.NewFake()
+	ed := writeFakeEditor(t, "printf '[x\\n' > \"$1\"\n")
+	f := &flags{yes: true, plain: true, editorCmd: ed}
+	if _, err := createSMSecret(context.Background(), c, "prod/token", nil, f); err != nil {
+		t.Fatalf("createSMSecret: %v", err)
+	}
+	if got := c.Current("prod/token"); got != "[x" {
+		t.Errorf("stored %q, want %q", got, "[x")
+	}
+}
+
+// The SDK would turn an invalid byte into U+FFFD, so the editor flow refuses
+// such text instead of storing a different secret.
+func TestCreateSMSecret_InvalidUTF8WithYesFails(t *testing.T) {
+	c := sm.NewFake()
+	ed := writeFakeEditor(t, "printf 'pass\\377' > \"$1\"\n")
+	f := &flags{yes: true, editorCmd: ed}
+	_, err := createSMSecret(context.Background(), c, "prod/token", nil, f)
+	if !errors.Is(err, errNotUTF8) {
+		t.Fatalf("err = %v, want errNotUTF8", err)
+	}
+	if len(c.Puts) != 0 {
+		t.Errorf("Puts = %q, want none", c.Puts)
+	}
+}
+
+// A secret created without a value has no current version, so reading it is
+// not-found; its first value must go in with Put, not a CreateSecret that AWS
+// rejects as already existing.
+func TestSMVersionlessSecretGetsFirstValue(t *testing.T) {
+	u, err := uri.Parse("sm://prod/token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("pipe-in", func(t *testing.T) {
+		c := sm.NewFake()
+		c.Meta["prod/token"] = &sm.Metadata{}
+		err := runSMPipeIn(context.Background(), c, smTarget{name: "prod/token"}, &flags{yes: true}, strings.NewReader("tok"), nil)
+		if err != nil {
+			t.Fatalf("runSMPipeIn: %v", err)
+		}
+		if got := c.Current("prod/token"); got != "tok" {
+			t.Errorf("stored %q, want %q", got, "tok")
+		}
+	})
+	t.Run("interactive", func(t *testing.T) {
+		c := sm.NewFake()
+		c.Meta["prod/token"] = &sm.Metadata{}
+		f := &flags{yes: true, editorCmd: writeFakeEditor(t, "printf 'tok' > \"$1\"\n")}
+		if err := smDispatch(context.Background(), c, u, f, strings.NewReader(""), io.Discard, false, false, nil); err != nil {
+			t.Fatalf("smDispatch: %v", err)
+		}
+		if got := c.Current("prod/token"); got != "tok" {
+			t.Errorf("stored %q, want %q", got, "tok")
+		}
+	})
+}
+
+func TestSMDispatch_PlainRefusesKey(t *testing.T) {
+	u, err := uri.Parse("sm://prod/db#pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = smDispatch(context.Background(), sm.NewFake(), u, &flags{plain: true}, strings.NewReader(""), io.Discard, false, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "--plain") {
+		t.Fatalf("err = %v, want a --plain refusal", err)
 	}
 }
 
@@ -283,6 +368,20 @@ func TestRunSMPipeIn(t *testing.T) {
 		{
 			name: "create compacts JSON", target: smTarget{name: "s"}, f: flags{yes: true},
 			stdin: "{ \"a\": 1 }\n", want: `{"a":1}`,
+		},
+		{
+			name: "invalid UTF-8 is refused", initial: "old",
+			target: smTarget{name: "s"}, f: flags{yes: true},
+			stdin: "pass\xff", want: "old", wantErr: "not valid UTF-8",
+		},
+		{
+			name: "--plain creates JSON-looking text as is", target: smTarget{name: "s"}, f: flags{yes: true, plain: true},
+			stdin: "{abc", want: "{abc",
+		},
+		{
+			name: "--plain replaces a JSON secret byte for byte", initial: `{"a":"1"}`,
+			target: smTarget{name: "s"}, f: flags{yes: true, plain: true},
+			stdin: "{ \"a\": 2 }\n", want: "{ \"a\": 2 }\n",
 		},
 		{
 			name: "create keeps plain bytes", target: smTarget{name: "s"}, f: flags{yes: true},

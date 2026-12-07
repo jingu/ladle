@@ -13,7 +13,8 @@ type FakeClient struct {
 	// Secrets maps a secret name to its versions, oldest first. The last one is
 	// the current version.
 	Secrets map[string][]*Secret
-	// Meta maps a secret name to its metadata.
+	// Meta maps a secret name to its metadata. A name in Meta with no entry in
+	// Secrets is a secret created without a value (no current version).
 	Meta map[string]*Metadata
 	// Puts records every value written (Create and Put) in order.
 	Puts []string
@@ -78,7 +79,7 @@ func (f *FakeClient) Describe(_ context.Context, name string) (*Metadata, error)
 }
 
 func (f *FakeClient) Create(_ context.Context, name, value, description string) error {
-	if _, ok := f.Secrets[name]; ok {
+	if _, ok := f.Meta[name]; ok {
 		return fmt.Errorf("secret %s already exists", name)
 	}
 	f.Puts = append(f.Puts, value)
@@ -88,7 +89,7 @@ func (f *FakeClient) Create(_ context.Context, name, value, description string) 
 }
 
 func (f *FakeClient) Put(_ context.Context, name, value string) error {
-	if _, ok := f.Secrets[name]; !ok {
+	if _, ok := f.Meta[name]; !ok {
 		return &NotFoundError{Name: name}
 	}
 	f.Puts = append(f.Puts, value)

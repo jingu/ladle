@@ -397,6 +397,13 @@ Notes:
 - A JSON secret must stay valid JSON. After an interactive edit, a parse error
   shows its line and column and asks whether to edit again (your text is kept) or
   abort; pipe-in and `--yes` fail instead. Whitespace-only changes are not written.
+- Input starting with `{` or `[` is checked as JSON. For a plain-text value that
+  only looks like JSON (a password such as `{abc`), pass `--plain` to store it as
+  given; when creating a secret interactively, the prompt also offers "save as
+  plain text".
+- Values must be valid UTF-8; other bytes are refused rather than stored altered.
+- A secret that exists without a value (created with no initial version) gets
+  its first value as a new version, the same as creating one.
 - A `#key` edit rewrites only that key's value; everything else in the document is
   kept byte for byte (a nested value is compacted in a compact document). If the
   secret gains a new version while you edit, the write is refused instead of

@@ -222,8 +222,9 @@ printf '%s' '{"user":"app"}' | ladle --yes --description 'app DB' sm://prod/myap
 existing value, refuses without `--reveal`; only add it when the user asked you
 to handle that secret, since the value ends up in your output. Writes with
 `--yes` need no `--reveal`. Stdin bytes are stored as-is (use `printf '%s'`, not
-`echo`, to avoid a trailing newline); JSON input must parse. `--meta` and
-`--append` are not supported for `sm://`.
+`echo`, to avoid a trailing newline) and must be valid UTF-8; JSON input must
+parse — add `--plain` when a plain-text value merely starts with `{` or `[`.
+`--meta` and `--append` are not supported for `sm://`.
 
 ## Useful flags
 
@@ -237,6 +238,7 @@ to handle that secret, since the value ends up in your output. Writes with
 | `--force` | Allow editing/uploading binary content |
 | `--editor` | Editor command (interactive mode only — not for agents) |
 | `--reveal` | `ssm://` — decrypt and expose SecureString values (use only when the user asked) |
+| `--plain` | `sm://` — store a whole-secret value as plain text, skipping the JSON check |
 | `--recursive` | `ssm://` — list parameters recursively |
 | `--type` | `ssm://` — type when creating a new parameter (String\|StringList\|SecureString) |
 | `--description` | `ssm://` — description to set when writing a parameter; omit to keep the current one |

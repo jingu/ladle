@@ -10,6 +10,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jingu/ladle/internal/diff"
 	"github.com/jingu/ladle/internal/editor"
@@ -60,6 +61,9 @@ func smDispatch(ctx context.Context, client sm.Client, u *uri.URI, f *flags, in 
 		return fmt.Errorf("--append is not supported for sm://")
 	}
 	t := smTarget{name: u.Bucket, key: u.Key, hasKey: u.HasKey}
+	if f.plain && t.hasKey {
+		return fmt.Errorf("--plain applies to a whole secret, not to a #key")
+	}
 
 	// Listings and history print to stdout whether or not it is a terminal:
 	// they show names and version ids, never values.
@@ -79,13 +83,17 @@ func smDispatch(ctx context.Context, client sm.Client, u *uri.URI, f *flags, in 
 
 	// A name that is not a secret but prefixes others is a namespace, mirroring
 	// the S3 and ssm:// directory redirect. Skipped when stdin is piped, where
-	// the intent is to create that name.
-	notFound := false
+	// the intent is to create that name. A secret that exists without a
+	// current version (created with no value) is filled in rather than edited.
+	notFound, noValue := false, false
 	if !t.hasKey && !stdinPiped {
-		if _, err := client.Describe(ctx, t.name); err != nil {
-			if !sm.IsNotFound(err) {
-				return err
-			}
+		md, err := client.Describe(ctx, t.name)
+		switch {
+		case err == nil:
+			noValue = md.CurrentVersionID == ""
+		case !sm.IsNotFound(err):
+			return err
+		default:
 			notFound = true
 			if names, lerr := client.List(ctx, t.name+"/"); lerr == nil && len(names) > 0 {
 				return runSMList(ctx, client, t.name+"/", f, out)
@@ -108,7 +116,10 @@ func smDispatch(ctx context.Context, client sm.Client, u *uri.URI, f *flags, in 
 		_, err = runSMKeyEdit(ctx, client, t, f)
 	case notFound:
 		fmt.Fprintf(os.Stderr, "%s does not exist — creating new secret.\n", t)
-		_, err = createSMSecret(ctx, client, t.name, f)
+		_, err = createSMSecret(ctx, client, t.name, nil, f)
+	case noValue:
+		fmt.Fprintf(os.Stderr, "%s has no current value — setting its first value.\n", t)
+		_, err = createSMSecret(ctx, client, t.name, &sm.Secret{Name: t.name}, f)
 	default:
 		_, err = runSMEdit(ctx, client, t.name, f)
 	}
@@ -165,7 +176,8 @@ func runSMEdit(ctx context.Context, client sm.Client, name string, f *flags) (st
 	}
 	sp.StopWithMessage(fmt.Sprintf("✓ Fetched %s", t))
 
-	isJSON := sm.IsJSON(sec.Value)
+	// --plain edits the stored text as it is: no indenting, no JSON check.
+	isJSON := !f.plain && sm.IsJSON(sec.Value)
 	compact := isJSON && sm.IsCompact(sec.Value)
 	before := sec.Value
 	if compact {
@@ -257,13 +269,19 @@ func runSMKeyEdit(ctx context.Context, client sm.Client, t smTarget, f *flags) (
 	return smConfirmAndPut(ctx, client, t, sec, before, after, value, f, sc)
 }
 
-// createSMSecret creates a secret from an empty editor buffer. Input that
-// starts like JSON must parse, and is stored compact, the form the AWS console
-// writes.
-func createSMSecret(ctx context.Context, client sm.Client, name string, f *flags) (string, error) {
+// createSMSecret writes a secret's first value from an empty editor buffer:
+// cur is nil for a new secret, or the existing secret when it has no current
+// version yet. Input that starts like JSON must parse — unless --plain is set or
+// the user chooses to keep it as plain text — and JSON is stored compact, the
+// form the AWS console writes.
+func createSMSecret(ctx context.Context, client sm.Client, name string, cur *sm.Secret, f *flags) (string, error) {
 	t := smTarget{name: name}
 	sc := bufio.NewScanner(os.Stdin)
-	after, ok, err := editSecretText(sc, f, smTempName(name, false), "", textDetectJSON)
+	mode := textDetectJSON
+	if f.plain {
+		mode = textPlain
+	}
+	after, ok, err := editSecretText(sc, f, smTempName(name, false), "", mode)
 	if err != nil {
 		return "", err
 	}
@@ -276,12 +294,13 @@ func createSMSecret(ctx context.Context, client sm.Client, name string, f *flags
 		return msg, nil
 	}
 	value := after
-	if sm.LooksLikeJSON(after) {
+	// Text that does not parse here was kept as plain text on purpose.
+	if !f.plain && sm.IsJSON(after) {
 		if value, err = sm.Compact(after); err != nil {
 			return "", err
 		}
 	}
-	return smConfirmAndPut(ctx, client, t, nil, "", after, value, f, sc)
+	return smConfirmAndPut(ctx, client, t, cur, "", after, value, f, sc)
 }
 
 // textMode says whether edited text must be JSON.
@@ -294,9 +313,10 @@ const (
 )
 
 // editSecretText runs the editor on before and returns what was saved. Text
-// that must be JSON (see textMode) is validated; on a parse error the user
-// picks between editing again — with their text intact — and aborting
-// (ok=false).
+// must be UTF-8, and text that must be JSON (see textMode) is validated; on
+// either error the user picks between editing again — with their text intact —
+// and aborting (ok=false). For a new secret (textDetectJSON) a JSON parse error
+// also offers keeping the text as plain text.
 //
 // The temp file holds a secret in plaintext, so it is removed on every path,
 // including failures: unlike other backends there is no recovery copy.
@@ -306,6 +326,16 @@ func editSecretText(sc *bufio.Scanner, f *flags, filename, before string, mode t
 		return "", false, err
 	}
 	defer editor.Cleanup(tmpPath)
+
+	// plainText drops a newline only if the editor can have added it: a value
+	// that already ended in one (a PEM block, say) keeps it, so an untouched
+	// save stays a no-op.
+	plainText := func(text string) string {
+		if strings.HasSuffix(before, "\n") {
+			return text
+		}
+		return trimEditorNewline(text)
+	}
 
 	editorCmd := editor.ResolveEditor(f.editorCmd)
 	for {
@@ -317,45 +347,69 @@ func editSecretText(sc *bufio.Scanner, f *flags, filename, before string, mode t
 			return "", false, fmt.Errorf("reading edited file: %w", err)
 		}
 		text := string(data)
-		if mode == textPlain || (mode == textDetectJSON && !sm.LooksLikeJSON(text)) {
-			// Only strip a newline the editor can have added: a value that
-			// already ended in one (a PEM block, say) keeps it, so an untouched
-			// save stays a no-op.
-			if strings.HasSuffix(before, "\n") {
-				return text, true, nil
+		var verr error
+		switch {
+		case !utf8.ValidString(text):
+			verr = errNotUTF8
+		case mode == textPlain || (mode == textDetectJSON && !sm.LooksLikeJSON(text)):
+			return plainText(text), true, nil
+		default:
+			if verr = sm.Validate(text); verr == nil {
+				// Whitespace around a JSON document is insignificant; drop the
+				// editor's final newline without a note.
+				return strings.TrimRight(text, "\r\n"), true, nil
 			}
-			return trimEditorNewline(text), true, nil
-		}
-		verr := sm.Validate(text)
-		if verr == nil {
-			// Whitespace around a JSON document is insignificant; drop the
-			// editor's final newline without a note.
-			return strings.TrimRight(text, "\r\n"), true, nil
 		}
 		fmt.Fprintf(os.Stderr, "Error: %v\n", verr)
 		// --yes promises no prompts, so there is no one to ask: fail.
 		if f.yes {
 			return "", false, verr
 		}
-		if !promptEditAgain(sc, os.Stderr) {
+		allowPlain := mode == textDetectJSON && verr != errNotUTF8
+		switch promptEditAgain(sc, os.Stderr, allowPlain) {
+		case choiceAbort:
 			return "", false, nil
+		case choicePlain:
+			return plainText(text), true, nil
 		}
 	}
 }
 
-// promptEditAgain asks whether to reopen the editor after invalid JSON. An
-// empty answer re-edits; EOF aborts.
-func promptEditAgain(sc *bufio.Scanner, out io.Writer) bool {
+// errNotUTF8 rejects text Secrets Manager cannot store as given: the SDK would
+// replace each invalid byte with U+FFFD, writing a different secret.
+var errNotUTF8 = errors.New("value is not valid UTF-8; Secrets Manager stores text secrets as UTF-8")
+
+// editChoice is the answer to promptEditAgain.
+type editChoice int
+
+const (
+	choiceAbort editChoice = iota
+	choiceEdit
+	choicePlain // keep the text as plain text instead of JSON
+)
+
+// promptEditAgain asks what to do after invalid input: reopen the editor,
+// abort, or — when allowPlain — keep the text as plain text. An empty answer
+// re-edits; EOF aborts.
+func promptEditAgain(sc *bufio.Scanner, out io.Writer, allowPlain bool) editChoice {
+	prompt := "(e)dit again / (a)bort [e]: "
+	if allowPlain {
+		prompt = "(e)dit again / save as (p)lain text / (a)bort [e]: "
+	}
 	for {
-		_, _ = fmt.Fprint(out, "(e)dit again / (a)bort [e]: ")
+		_, _ = fmt.Fprint(out, prompt)
 		if !sc.Scan() {
-			return false
+			return choiceAbort
 		}
 		switch strings.ToLower(strings.TrimSpace(sc.Text())) {
 		case "", "e", "edit":
-			return true
+			return choiceEdit
 		case "a", "abort":
-			return false
+			return choiceAbort
+		case "p", "plain":
+			if allowPlain {
+				return choicePlain
+			}
 		}
 	}
 }
@@ -447,8 +501,9 @@ func warnRotation(ctx context.Context, client sm.Client, name string, exists boo
 // being edited.
 var errSecretChanged = errors.New("the secret changed while you were editing it (a new version is current); re-run to edit the latest value")
 
-// smPut writes value as a new version of an existing secret (cur non-nil) or
-// creates the secret (cur nil). Just before writing it checks which version is
+// smPut writes value as a new version of an existing secret (cur non-nil, with
+// an empty VersionID when the secret has no current version yet) or creates the
+// secret (cur nil). Just before writing it checks which version is
 // current: a key edit rewrites the whole document, so writing over a version
 // someone else put during the edit would silently drop their change. The check
 // and the write are two calls, so this narrows the race rather than closing it.
@@ -520,6 +575,9 @@ func runSMPipeIn(ctx context.Context, client sm.Client, t smTarget, f *flags, in
 		return fmt.Errorf("reading stdin: %w", err)
 	}
 	input := string(data)
+	if !utf8.ValidString(input) {
+		return errNotUTF8
+	}
 
 	var (
 		cur                  *sm.Secret
@@ -552,24 +610,39 @@ func runSMPipeIn(ctx context.Context, client sm.Client, t smTarget, f *flags, in
 		cur, err = getSecretString(ctx, client, t.name)
 		switch {
 		case sm.IsNotFound(err):
-			cur, value = nil, input
-			if sm.LooksLikeJSON(input) {
+			// No current value does not mean no secret: one created without a
+			// value has no AWSCURRENT version. Fill that one in with Put; only a
+			// secret Describe cannot find is created. cur carries no version id,
+			// so smPut refuses if a current version appears before the write.
+			_, err = client.Describe(ctx, t.name)
+			switch {
+			case err == nil:
+				cur = &sm.Secret{Name: t.name}
+				fmt.Fprintf(os.Stderr, "Secret %s has no current value — will set its first value.\n", t)
+			case sm.IsNotFound(err):
+				cur = nil
+				fmt.Fprintf(os.Stderr, "Secret %s does not exist — will create it.\n", t)
+			default:
+				return err
+			}
+			value = input
+			if !f.plain && sm.LooksLikeJSON(input) {
 				if value, err = compactValid(input); err != nil {
 					return err
 				}
 			}
 			after = prettyIfJSON(value)
-			fmt.Fprintf(os.Stderr, "Secret %s does not exist — will create it.\n", t)
 		case err != nil:
 			return err
 		default:
 			existed = true
-			wasJSON := sm.IsJSON(cur.Value)
+			wasJSON := !f.plain && sm.IsJSON(cur.Value)
 			value = input
 			// JSON input must parse whether the secret already was JSON or is
 			// becoming JSON, the same rule as creating one. It is stored compact
-			// unless it replaces an indented document.
-			if wasJSON || sm.LooksLikeJSON(input) {
+			// unless it replaces an indented document. --plain stores the bytes
+			// as given.
+			if wasJSON || (!f.plain && sm.LooksLikeJSON(input)) {
 				if err := sm.Validate(input); err != nil {
 					return err
 				}
