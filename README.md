@@ -360,6 +360,68 @@ works. When stdout is redirected/piped, a listing is printed instead. In the
 browser, SecureString values are masked in the version-preview pane unless
 `--reveal` is set.
 
+## Secrets Manager
+
+`sm://` edits **AWS Secrets Manager** secrets with the same edit → diff → confirm
+flow. Secret names often contain `/` (`prod/myapp/db`), so the whole path after
+the scheme is the secret name, and a `#key` fragment selects one top-level key of
+a JSON secret.
+
+```bash
+# Edit the whole secret. A compact JSON secret opens indented and is written back compact.
+ladle --reveal sm://prod/myapp/db
+
+# Edit one key of a JSON secret (a string value is edited without its quotes)
+ladle --reveal sm://prod/myapp/db#DB_PASS
+
+# Add a key, or create a new secret, in your editor (no --reveal needed: nothing existing is shown)
+ladle sm://prod/myapp/db#DB_NAME
+ladle --description 'Fastly API key' sm://prod/myapp/fastly
+
+# Read / write via pipes
+ladle --reveal sm://prod/myapp/db#DB_PASS > pass.txt
+printf '%s' "$NEW_PASS" | ladle --yes sm://prod/myapp/db#DB_PASS
+
+# A plain-text value that starts with { or [ (skip the JSON check)
+printf '%s' "$TOKEN" | ladle --yes --plain sm://prod/myapp/token
+
+# Listings (names only, no --reveal): secrets under a prefix, and a secret's keys
+ladle sm://prod/              # one level; --recursive for every name
+ladle sm://prod/myapp/db#
+
+# Version history (tab-separated: version id, created RFC3339 UTC, staging labels)
+ladle --versions sm://prod/myapp/db
+```
+
+Notes:
+- Every value is a secret, and without `--reveal` none is printed: editing,
+  piping a value out, and reviewing an update to an existing value refuse, while
+  creating a secret, adding a key, and `--yes` writes go ahead with the diff hidden.
+- A JSON secret must stay valid JSON. After an interactive edit, a parse error
+  shows its line and column and asks whether to edit again (your text is kept) or
+  abort; pipe-in and `--yes` fail instead. Whitespace-only changes are not written.
+- Input starting with `{` or `[` is checked as JSON. For a plain-text value that
+  only looks like JSON (a password such as `{abc`), pass `--plain` to store it as
+  given; when creating a secret interactively, the prompt also offers "save as
+  plain text".
+- Values must be valid UTF-8; other bytes are refused rather than stored altered.
+- A secret that exists without a value (created with no initial version) gets
+  its first value as a new version, the same as creating one.
+- A `#key` edit rewrites only that key's value; everything else in the document is
+  kept byte for byte (a nested value is compacted in a compact document). If the
+  secret gains a new version while you edit, the write is refused instead of
+  overwriting that change (checked just before writing, so not atomic).
+- Temp files hold plaintext secrets, so they are removed on every exit, including
+  failures (unlike other backends, there is no recovery copy).
+- A warning is shown before writing a secret with rotation enabled.
+- Binary secrets (`SecretBinary`), `--meta`, `--append`, and the TUI browser are not
+  supported yet; interactive listings print to the terminal.
+
+**Required IAM actions:** `secretsmanager:GetSecretValue`, `secretsmanager:DescribeSecret`,
+`secretsmanager:PutSecretValue`, `secretsmanager:CreateSecret` (new secrets),
+`secretsmanager:ListSecrets` (listings), `secretsmanager:ListSecretVersionIds` (`--versions`),
+plus KMS for a customer-managed key.
+
 ## Installation
 
 ### Homebrew
@@ -450,10 +512,11 @@ Use `--endpoint-url` to target the Azurite emulator.
 | `--yes` | `-y` | Skip confirmation prompt |
 | `--dry-run` | | Show diff without uploading |
 | `--force` | | Force editing of binary files |
-| `--reveal` | | Decrypt and expose SecureString values (`ssm://`) |
-| `--recursive` | | List parameters recursively (`ssm://`) |
+| `--reveal` | | Expose secret values: decrypt SecureString (`ssm://`), show any secret (`sm://`) |
+| `--recursive` | | List parameters / secrets recursively (`ssm://`, `sm://`) |
+| `--plain` | | Store an `sm://` secret as plain text, skipping the JSON check |
 | `--type` | | Type when creating a new `ssm://` parameter (String\|StringList\|SecureString) |
-| `--description` | | Description to set when writing an `ssm://` parameter (empty keeps the current one) |
+| `--description` | | Description to set when writing an `ssm://` parameter (empty keeps the current one) or creating an `sm://` secret |
 | `--profile` | | AWS named profile |
 | `--region` | | AWS region |
 | `--account` | | Azure storage account name (or `AZURE_STORAGE_ACCOUNT`) |

@@ -319,6 +319,49 @@ ladle --reveal ssm:///myapp/prod/db-password > secret # 復号して標準出力
 
 対話実行時、ディレクトリ URI は S3 と同じ TUI ブラウザを開きます（ツリー移動・`/` フィルタ・編集/メタデータ/バージョン/ダウンロード/コピー/移動/削除のコンテキストメニュー）。末尾スラッシュの無い名前空間（子はあるがそれ自体はパラメータでない）もブラウザを開くため、スラッシュを付け忘れても動作します。stdout をリダイレクト/パイプした場合は一覧を出力します。ブラウザのバージョンプレビュー枠では、`--reveal` が無い限り SecureString の値はマスクされます。
 
+## Secrets Manager
+
+`sm://` は **AWS Secrets Manager** のシークレットを、同じ「編集 → diff → 確認」フローで編集します。シークレット名には `/` がよく入る（`prod/myapp/db`）ため、スキーム以降のパス全体をシークレット名とし、`#key` で JSON シークレットのトップレベルのキーを 1 つ指定します。
+
+```bash
+# シークレット全体を編集。1 行の JSON は整形して開き、1 行に戻して保存する
+ladle --reveal sm://prod/myapp/db
+
+# JSON シークレットのキーを 1 つ編集（文字列の値は引用符なしで編集）
+ladle --reveal sm://prod/myapp/db#DB_PASS
+
+# キーの追加・シークレットの新規作成（既存の値を表示しないので --reveal は不要）
+ladle sm://prod/myapp/db#DB_NAME
+ladle --description 'Fastly API key' sm://prod/myapp/fastly
+
+# パイプで読み書き
+ladle --reveal sm://prod/myapp/db#DB_PASS > pass.txt
+printf '%s' "$NEW_PASS" | ladle --yes sm://prod/myapp/db#DB_PASS
+
+# { や [ で始まる平文の値（JSON の検査をしない）
+printf '%s' "$TOKEN" | ladle --yes --plain sm://prod/myapp/token
+
+# 一覧（名前だけなので --reveal は不要）: プレフィックス配下のシークレットと、シークレットのキー
+ladle sm://prod/              # 1 階層ずつ。--recursive で全階層
+ladle sm://prod/myapp/db#
+
+# バージョン履歴（タブ区切り: version id, 作成日時 RFC3339 UTC, ステージングラベル）
+ladle --versions sm://prod/myapp/db
+```
+
+補足:
+- 値はすべて秘密として扱い、`--reveal` がなければ一切表示しません。既存の値の編集・パイプ出力・更新時の diff 確認は拒否し、新規作成・キー追加・`--yes` での書き込みは diff を伏せて実行します。
+- JSON シークレットは正しい JSON のまま保つ必要があります。対話編集で解析エラーになると行と桁を表示し、編集し直す（入力した内容は残ります）か中止するかを選べます。パイプ入力と `--yes` ではエラーで終了します。空白だけの変更は書き込みません。
+- `{` か `[` で始まる入力は JSON として検査します。JSON のように見えるだけの平文（`{abc` のようなパスワード）は `--plain` を付けるとそのまま保存します。対話でシークレットを新規作成する場合は、確認の選択肢から「平文として保存」も選べます。
+- 値は正しい UTF-8 である必要があります。それ以外のバイトは、書き換えて保存せずに拒否します。
+- 値を持たずに作成されたシークレット（初期バージョンなし）には、新規作成と同じ流れで最初の値を入れます。
+- `#key` の編集はそのキーの値だけを書き換え、文書の他の部分はバイト単位で保ちます（1 行の文書の中の入れ子の値は 1 行に詰めます）。編集中にシークレットに新しいバージョンができた場合は、上書きせずに書き込みを拒否します（書き込み直前の確認なので、アトミックではありません）。
+- 一時ファイルは平文の秘密を含むため、失敗時も含めて必ず削除します（他のバックエンドと違い、復旧用のコピーは残しません）。
+- ローテーションが有効なシークレットへの書き込みでは、警告を表示します。
+- バイナリシークレット（`SecretBinary`）、`--meta`、`--append`、TUI ブラウザには未対応です。対話実行時の一覧も端末に出力します。
+
+**必要な IAM アクション:** `secretsmanager:GetSecretValue`、`secretsmanager:DescribeSecret`、`secretsmanager:PutSecretValue`、`secretsmanager:CreateSecret`（新規作成）、`secretsmanager:ListSecrets`（一覧）、`secretsmanager:ListSecretVersionIds`（`--versions`）。カスタマー管理キーを使う場合は KMS の権限も必要です。
+
 ## インストール
 
 ### Homebrew
@@ -407,10 +450,11 @@ Azurite エミュレータを使う場合は `--endpoint-url` を指定します
 | `--yes` | `-y` | 確認プロンプトをスキップ |
 | `--dry-run` | | アップロードせずにdiffのみ表示 |
 | `--force` | | バイナリファイルでも強制的に編集 |
-| `--reveal` | | SecureString の値を復号して露出（`ssm://`） |
-| `--recursive` | | パラメータを再帰的に一覧（`ssm://`） |
+| `--reveal` | | 秘密の値を露出（`ssm://` の SecureString を復号、`sm://` のシークレット） |
+| `--recursive` | | パラメータ／シークレットを再帰的に一覧（`ssm://`、`sm://`） |
+| `--plain` | | `sm://` のシークレットを JSON の検査なしに平文として保存 |
 | `--type` | | 新規 `ssm://` パラメータ作成時の型（String\|StringList\|SecureString） |
-| `--description` | | `ssm://` パラメータ書き込み時に設定する説明（空なら現在の説明を維持） |
+| `--description` | | `ssm://` パラメータ書き込み時に設定する説明（空なら現在の説明を維持）、または `sm://` シークレット作成時の説明 |
 | `--profile` | | AWS named profile |
 | `--region` | | AWSリージョン |
 | `--account` | | Azure ストレージアカウント名（または `AZURE_STORAGE_ACCOUNT`） |
