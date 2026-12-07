@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- AWS Secrets Manager backend via the `sm://` scheme. The whole path is the secret name
+  (names may contain `/`) and a `#key` fragment selects one top-level key of a JSON secret.
+  Supports whole-secret and per-key edit (a key edit rewrites only that value, keeping the
+  rest of the document byte for byte), creating secrets and adding keys, pipe in/out,
+  listings (`sm://prod/`, and `sm://name#` for a secret's keys), and `--versions`. No value
+  is printed without `--reveal`. Invalid JSON and non-UTF-8 input are refused rather than
+  stored, and a write is refused if the secret gained a new version during the edit.
+- `--plain` flag for `sm://`: store a whole-secret value as plain text, skipping the JSON
+  check, for values such as a password that starts with `{`. Interactive creation also
+  offers "save as plain text" when the text does not parse.
 - Editing a URI that does not exist yet now creates it: the editor opens on an empty
   buffer and saving uploads the new object (`s3://`/`gs://`/`az://`) or puts the new
   parameter (`ssm://`), instead of failing with "not found". Only a genuine not-found

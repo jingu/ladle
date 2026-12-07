@@ -120,7 +120,8 @@ AWS SSM Parameter Store (ssm:// — no bucket; path is the parameter name):
 AWS Secrets Manager (sm:// — path is the secret name; #key selects a JSON key):
   ladle --reveal sm://prod/myapp/db                       # edit the whole secret
   ladle --reveal sm://prod/myapp/db#DB_PASS               # edit one key of a JSON secret
-  ladle sm://prod/myapp/db#                               # list the secret's keys`,
+  ladle sm://prod/myapp/db#                               # list the secret's keys
+  printf '%s' "$TOKEN" | ladle --yes --plain sm://prod/myapp/token  # plain text, no JSON check`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.MaximumNArgs(1),
